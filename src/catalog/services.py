@@ -3,7 +3,7 @@ from uuid import UUID
 from django.db import IntegrityError, transaction
 from catalog.models import Product
 from common.exceptions import ConflictDomainError, NotFoundDomainError, ValidationDomainError
-from inventory.models import Stock
+from inventory.services import initialize_stock
 
 
 @transaction.atomic
@@ -29,8 +29,7 @@ def create_product(
     except IntegrityError as exc:
         raise ConflictDomainError(f"Product with SKU '{sku}' already exists.") from exc
 
-    # Initialize 1-to-1 stock row so row-level locking always has a target row
-    Stock.objects.create(product=product, available_quantity=0, reserved_quantity=0)
+    initialize_stock(product_id=product.id)
     return product
 
 

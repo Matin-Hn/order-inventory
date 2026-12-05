@@ -11,6 +11,15 @@ def _lock_stock_for_product(product_id: UUID) -> Stock:
         raise NotFoundDomainError(f"Stock record for product '{product_id}' not found.") from exc
 
 
+def initialize_stock(*, product_id: UUID) -> Stock:
+    """Creates the initial 1-to-1 stock record for a newly created product."""
+    stock, _ = Stock.objects.get_or_create(
+        product_id=product_id,
+        defaults={"available_quantity": 0, "reserved_quantity": 0},
+    )
+    return stock
+
+
 @transaction.atomic
 def receive_stock(
     *,
