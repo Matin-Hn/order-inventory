@@ -14,9 +14,45 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
-from django.contrib import admin
 from django.urls import path
+from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
+from catalog.views import ProductDetailView, ProductListCreateView
+from inventory.views import (
+    ProductStockAdjustView,
+    ProductStockDetailView,
+    ProductStockMovementListView,
+    ProductStockReceiveView,
+)
+from orders.views import (
+    ExpireReservationsOperationView,
+    OrderCancelView,
+    OrderDetailView,
+    OrderListCreateView,
+)
+from payments.views import OrderPaymentSubmitView
 
 urlpatterns = [
-    path('admin/', admin.site.urls),
+    # OpenAPI / Swagger Documentation
+    path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
+    path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
+    path("api/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
+
+    # Catalog
+    path("api/v1/products/", ProductListCreateView.as_view(), name="product-list-create"),
+    path("api/v1/products/<uuid:product_id>/", ProductDetailView.as_view(), name="product-detail"),
+
+    # Inventory
+    path("api/v1/products/<uuid:product_id>/stock/", ProductStockDetailView.as_view(), name="product-stock"),
+    path("api/v1/products/<uuid:product_id>/stock/receive/", ProductStockReceiveView.as_view(), name="product-stock-receive"),
+    path("api/v1/products/<uuid:product_id>/stock/adjust/", ProductStockAdjustView.as_view(), name="product-stock-adjust"),
+    path("api/v1/products/<uuid:product_id>/stock/movements/", ProductStockMovementListView.as_view(), name="product-stock-movements"),
+
+    # Orders & Operations
+    path("api/v1/orders/", OrderListCreateView.as_view(), name="order-list-create"),
+    path("api/v1/orders/<uuid:order_id>/", OrderDetailView.as_view(), name="order-detail"),
+    path("api/v1/orders/<uuid:order_id>/cancel/", OrderCancelView.as_view(), name="order-cancel"),
+    path("api/v1/operations/expire-reservations/", ExpireReservationsOperationView.as_view(), name="expire-reservations"),
+
+    # Payments
+    path("api/v1/orders/<uuid:order_id>/payments/", OrderPaymentSubmitView.as_view(), name="order-payment-submit"),
 ]

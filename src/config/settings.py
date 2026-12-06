@@ -47,6 +47,7 @@ INSTALLED_APPS = [
     'catalog',
     'inventory',
     'orders',
+    'payments'
 ]
 
 MIDDLEWARE = [
@@ -142,4 +143,19 @@ MAILERS = {
     'default': {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
+}
+
+
+REST_FRAMEWORK = {
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "EXCEPTION_HANDLER": "common.exception_handler.custom_exception_handler",
+    "DEFAULT_PAGINATION_CLASS": "common.pagination.StandardPagination",
+    "PAGE_SIZE": 20,
+}
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Order & Inventory Management API",
+    "DESCRIPTION": "Backend API for managing products, inventory reservations, orders, and simulated payments.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
 }
