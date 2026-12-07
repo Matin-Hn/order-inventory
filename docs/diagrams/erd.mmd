@@ -5,14 +5,13 @@ erDiagram
     PRODUCT ||--o{ ORDER_ITEM : "referenced in"
     ORDER ||--|{ ORDER_ITEM : "contains"
     ORDER ||--o{ PAYMENT_ATTEMPT : "has attempts"
-    ORDER ||--o{ NOTIFICATION_EVENT : "triggers"
 
     PRODUCT {
         uuid id PK
         varchar sku UK
         varchar name
         text description
-        decimal price
+        int price "positive integer IRT"
         boolean is_active
         timestamptz created_at
         timestamptz updated_at
@@ -23,6 +22,7 @@ erDiagram
         uuid product_id FK, UK
         int available_quantity
         int reserved_quantity
+        timestamptz created_at
         timestamptz updated_at
     }
 
@@ -43,8 +43,8 @@ erDiagram
         uuid id PK
         varchar customer_id
         varchar status
-        decimal total_amount
-        varchar currency
+        bigint total_amount "positive 64-bit IRT"
+        varchar currency "default IRT"
         timestamptz reservation_expires_at
         timestamptz confirmed_at
         timestamptz cancelled_at
@@ -58,15 +58,15 @@ erDiagram
         uuid order_id FK
         uuid product_id FK
         int quantity
-        decimal unit_price
-        decimal line_total
+        int unit_price "IRT snapshot"
+        bigint line_total "IRT snapshot"
     }
 
     PAYMENT_ATTEMPT {
         uuid id PK
         uuid order_id FK
-        decimal amount
-        varchar status
+        bigint amount "positive 64-bit IRT"
+        varchar status "PENDING|SUCCEEDED|FAILED|REQUIRES_REFUND"
         varchar provider_reference UK
         varchar failure_reason
         timestamptz created_at
@@ -78,17 +78,20 @@ erDiagram
         varchar scope
         varchar key
         varchar request_hash
-        smallint response_status
-        jsonb response_body
+        varchar status "IN_PROGRESS|COMPLETED"
+        smallint response_status "nullable while IN_PROGRESS"
+        jsonb response_body "nullable while IN_PROGRESS"
         timestamptz created_at
+        timestamptz updated_at
     }
 
     NOTIFICATION_EVENT {
         uuid id PK
-        uuid order_id FK
+        varchar aggregate_type "e.g. ORDER"
+        uuid aggregate_id "decoupled correlation id"
         varchar event_type
         jsonb payload
-        varchar status
+        varchar status "PENDING|SENT|FAILED"
         timestamptz created_at
     }
 ```
