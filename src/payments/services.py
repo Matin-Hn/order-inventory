@@ -1,89 +1,135 @@
+import logging
 from uuid import UUID
-from django.db import transaction
-from django.utils import timezone
-from common.exceptions import ConflictDomainError, NotFoundDomainError
-from common.services import enqueue_notification_event
-from inventory import services as inventory_services
-from orders.models import Order, OrderStatus
-from orders.services import _expire_locked_order, _transition_order_status
-from payments.gateway import SimulatedPaymentGateway
+from common.exceptions import ConflictDomainError
+from orders import services as orders_services
+from payments.gateway import (
+    PaymentGateway,
+    PaymentSimulationOutcome,
+    SimulatedPaymentGateway,
+)
 from payments.models import PaymentAttempt
 
+logger = logging.getLogger(__name__)
 
-def submit_payment(*, order_id: UUID, simulate_outcome: str = "SUCCEED") -> PaymentAttempt:
-    # Step 1: Pre-check order state before calling external gateway (no DB lock held)
-    order = Order.objects.filter(id=order_id).first()
-    if order is None:
-        raise NotFoundDomainError("Order not found.")
+_default_gateway: PaymentGateway = SimulatedPaymentGateway()
 
-    if order.status != OrderStatus.PENDING_PAYMENT:
-        raise ConflictDomainError(
-            f"Cannot process payment for order in status '{order.status}'."
-        )
 
-    if order.reservation_expires_at <= timezone.now():
-        with transaction.atomic():
-            locked_order = Order.objects.select_for_update().get(id=order_id)
-            _expire_locked_order(locked_order)
-        raise ConflictDomainError("Order reservation has expired.")
+def submit_payment(
+    *,
+    order_id: UUID,
+    simulate_outcome: PaymentSimulationOutcome | str = PaymentSimulationOutcome.SUCCEED,
+    gateway: PaymentGateway | None = None,
+) -> PaymentAttempt:
+    """
+    Executes split-transaction payment orchestration:
+      1. Pre-check order eligibility via orders.services (no DB lock held across gateway).
+      2. Persist a PENDING PaymentAttempt audit record before calling external gateway.
+      3. Execute simulated gateway charge outside any DB transaction/lock.
+      4. Delegate atomic order settlement (confirm or fail) back to orders.services,
+         recording REQUIRES_REFUND if the gateway charged an order that expired/cancelled mid-call.
+    """
+    outcome = PaymentSimulationOutcome(str(simulate_outcome).upper())
+    active_gateway = gateway or _default_gateway
 
-    # Step 2: Execute simulated payment outside DB transaction
-    gateway_result = SimulatedPaymentGateway.charge(
-        order_id=order.id,
-        amount=order.total_amount,
-        simulate_outcome=simulate_outcome,
+    # Step 1: Pre-check order state and lazily expire if already overdue (no lock held).
+    payment_ctx = orders_services.prepare_order_for_payment(order_id=order_id)
+
+    # Step 2: Persist durable PENDING attempt before calling external payment gateway.
+    attempt = PaymentAttempt.objects.create(
+        order_id=payment_ctx.order_id,
+        amount=payment_ctx.total_amount,
+        status=PaymentAttempt.Status.PENDING,
+    )
+    logger.info(
+        "Payment attempt initiated",
+        extra={
+            "payment_attempt_id": str(attempt.id),
+            "order_id": str(payment_ctx.order_id),
+            "amount": payment_ctx.total_amount,
+            "currency": payment_ctx.currency,
+        },
     )
 
-    # Step 3: Settle order state and stock atomically under row lock
-    with transaction.atomic():
-        locked_order = Order.objects.select_for_update().get(id=order_id)
+    # Step 3: Execute simulated payment outside DB transaction/locks.
+    try:
+        gateway_result = active_gateway.charge(
+            order_id=payment_ctx.order_id,
+            amount=payment_ctx.total_amount,
+            currency=payment_ctx.currency,
+            simulate_outcome=outcome,
+        )
+    except Exception:
+        PaymentAttempt.objects.filter(id=attempt.id).update(
+            status=PaymentAttempt.Status.FAILED,
+            failure_reason="Payment gateway call failed unexpectedly.",
+        )
+        logger.exception(
+            "Payment gateway raised unexpected error",
+            extra={
+                "payment_attempt_id": str(attempt.id),
+                "order_id": str(payment_ctx.order_id),
+            },
+        )
+        raise
 
-        # Re-verify status in case cancellation or expiry won the race during gateway execution
-        if locked_order.status != OrderStatus.PENDING_PAYMENT:
-            raise ConflictDomainError(
-                f"Order transitioned to '{locked_order.status}' while payment was processing."
-            )
-
-        item_pairs = list(locked_order.items.values_list("product_id", "quantity"))
-
-        if gateway_result.succeeded:
-            attempt = PaymentAttempt.objects.create(
-                order=locked_order,
-                amount=locked_order.total_amount,
-                status=PaymentAttempt.Status.SUCCEEDED,
+    # Step 4: Delegate atomic order state transition & stock settlement to orders.services.
+    if gateway_result.succeeded:
+        settlement = orders_services.confirm_order_payment(
+            order_id=payment_ctx.order_id,
+            provider_reference=gateway_result.provider_reference or "",
+        )
+        if not settlement.settled:
+            # Partial failure: gateway charged customer, but order expired/cancelled mid-flight.
+            PaymentAttempt.objects.filter(id=attempt.id).update(
+                status=PaymentAttempt.Status.REQUIRES_REFUND,
                 provider_reference=gateway_result.provider_reference,
+                failure_reason=settlement.reason,
             )
-            _transition_order_status(locked_order, OrderStatus.CONFIRMED)
-            locked_order.confirmed_at = timezone.now()
-            locked_order.save(update_fields=["status", "confirmed_at", "updated_at"])
-
-            inventory_services.commit_items(order_id=locked_order.id, items=item_pairs)
-
-            enqueue_notification_event(
-                order=locked_order,
-                event_type="ORDER_CONFIRMED",
-                payload={
-                    "order_id": str(locked_order.id),
-                    "customer_id": locked_order.customer_id,
-                    "total_amount": str(locked_order.total_amount),
-                    "currency": locked_order.currency,
+            logger.error(
+                "Partial failure: gateway succeeded but order could not be confirmed; refund required",
+                extra={
+                    "payment_attempt_id": str(attempt.id),
+                    "order_id": str(payment_ctx.order_id),
+                    "order_status": settlement.order_status,
+                    "provider_reference": gateway_result.provider_reference,
+                    "reason": settlement.reason,
                 },
             )
-            return attempt
+            raise ConflictDomainError(settlement.reason, code="payment_settlement_conflict")
 
-        attempt = PaymentAttempt.objects.create(
-            order=locked_order,
-            amount=locked_order.total_amount,
-            status=PaymentAttempt.Status.FAILED,
+        PaymentAttempt.objects.filter(id=attempt.id).update(
+            status=PaymentAttempt.Status.SUCCEEDED,
             provider_reference=gateway_result.provider_reference,
-            failure_reason=gateway_result.failure_reason,
         )
-        _transition_order_status(locked_order, OrderStatus.PAYMENT_FAILED)
-        locked_order.save(update_fields=["status", "updated_at"])
+        logger.info(
+            "Payment attempt succeeded",
+            extra={
+                "payment_attempt_id": str(attempt.id),
+                "order_id": str(payment_ctx.order_id),
+                "provider_reference": gateway_result.provider_reference,
+            },
+        )
+        return PaymentAttempt.objects.select_related("order").get(id=attempt.id)
 
-        inventory_services.release_items(
-            order_id=locked_order.id,
-            items=item_pairs,
-            reason=f"Payment failed: {gateway_result.failure_reason}",
-        )
-        return attempt
+    settlement = orders_services.fail_order_payment(
+        order_id=payment_ctx.order_id,
+        failure_reason=gateway_result.failure_reason,
+    )
+    PaymentAttempt.objects.filter(id=attempt.id).update(
+        status=PaymentAttempt.Status.FAILED,
+        provider_reference=gateway_result.provider_reference,
+        failure_reason=gateway_result.failure_reason,
+    )
+    logger.info(
+        "Payment attempt failed",
+        extra={
+            "payment_attempt_id": str(attempt.id),
+            "order_id": str(payment_ctx.order_id),
+            "order_status": settlement.order_status,
+            "failure_reason": gateway_result.failure_reason,
+        },
+    )
+    if not settlement.settled:
+        raise ConflictDomainError(settlement.reason, code="payment_settlement_conflict")
+
+    return PaymentAttempt.objects.select_related("order").get(id=attempt.id)

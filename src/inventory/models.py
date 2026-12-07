@@ -1,5 +1,3 @@
-from django.db import models
-
 import uuid
 from django.db import models
 from common.models import TimeStampedUUIDModel
@@ -35,6 +33,11 @@ class StockMovement(models.Model):
         RELEASE = "RELEASE", "Release"
         COMMIT = "COMMIT", "Commit"
 
+    class ReferenceType(models.TextChoices):
+        ORDER = "ORDER", "Order"
+        MANUAL_RECEIPT = "MANUAL_RECEIPT", "Manual Receipt"
+        MANUAL_ADJUSTMENT = "MANUAL_ADJUSTMENT", "Manual Adjustment"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     stock = models.ForeignKey(
         Stock,
@@ -45,7 +48,7 @@ class StockMovement(models.Model):
     quantity_delta = models.IntegerField()
     available_after = models.IntegerField()
     reserved_after = models.IntegerField()
-    reference_type = models.CharField(max_length=50)
+    reference_type = models.CharField(max_length=50, choices=ReferenceType.choices)
     reference_id = models.CharField(max_length=64)
     reason = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -56,7 +59,7 @@ class StockMovement(models.Model):
             models.Index(fields=["reference_type", "reference_id"], name="idx_movement_ref"),
         ]
         constraints = [
-            # Defense-in-depth: جلوگیری از ثبت دوباره حرکت یکسان برای یک سفارش و یک کالا
+            # Defense-in-depth: prevent duplicate stock mutations for the same order, product, and movement type.
             models.UniqueConstraint(
                 fields=["stock", "reference_type", "reference_id", "movement_type"],
                 condition=models.Q(reference_type="ORDER"),

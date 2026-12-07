@@ -1,5 +1,3 @@
-from django.db import models
-
 import uuid
 from django.db import models
 
@@ -14,13 +12,23 @@ class TimeStampedUUIDModel(models.Model):
 
 
 class IdempotencyKey(models.Model):
+    class Status(models.TextChoices):
+        IN_PROGRESS = "IN_PROGRESS", "In Progress"
+        COMPLETED = "COMPLETED", "Completed"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     scope = models.CharField(max_length=100)
     key = models.CharField(max_length=255)
     request_hash = models.CharField(max_length=64)
-    response_status = models.PositiveSmallIntegerField()
-    response_body = models.JSONField()
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.IN_PROGRESS,
+    )
+    response_status = models.PositiveSmallIntegerField(null=True, blank=True)
+    response_body = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         constraints = [
@@ -37,13 +45,14 @@ class NotificationEvent(models.Model):
         SENT = "SENT", "Sent"
         FAILED = "FAILED", "Failed"
 
+    class EventType(models.TextChoices):
+        ORDER_CONFIRMED = "ORDER_CONFIRMED", "Order Confirmed"
+        ORDER_CANCELLED = "ORDER_CANCELLED", "Order Cancelled"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    order = models.ForeignKey(
-        "orders.Order",
-        on_delete=models.CASCADE,
-        related_name="notification_events",
-    )
-    event_type = models.CharField(max_length=50)
+    aggregate_type = models.CharField(max_length=50)
+    aggregate_id = models.UUIDField()
+    event_type = models.CharField(max_length=50, choices=EventType.choices)
     payload = models.JSONField()
     status = models.CharField(
         max_length=20,
@@ -55,4 +64,5 @@ class NotificationEvent(models.Model):
     class Meta:
         indexes = [
             models.Index(fields=["status", "created_at"], name="idx_notif_status_created"),
+            models.Index(fields=["aggregate_type", "aggregate_id"], name="idx_notif_aggregate"),
         ]

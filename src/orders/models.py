@@ -1,7 +1,4 @@
-from django.db import models
-
 import uuid
-from decimal import Decimal
 from django.db import models
 from common.models import TimeStampedUUIDModel
 
@@ -21,8 +18,9 @@ class Order(TimeStampedUUIDModel):
         choices=OrderStatus.choices,
         default=OrderStatus.PENDING_PAYMENT,
     )
-    total_amount = models.DecimalField(max_digits=14, decimal_places=2)
-    currency = models.CharField(max_length=3, default="USD")
+    # Stored as positive 64-bit integer in Iranian Toman (IRT) to prevent 32-bit overflow on large orders.
+    total_amount = models.PositiveBigIntegerField()
+    currency = models.CharField(max_length=3, default="IRT")
     reservation_expires_at = models.DateTimeField()
     confirmed_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
@@ -35,8 +33,8 @@ class Order(TimeStampedUUIDModel):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(total_amount__gte=Decimal("0.00")),
-                name="chk_order_total_non_negative",
+                condition=models.Q(total_amount__gt=0),
+                name="chk_order_total_positive",
             )
         ]
 
@@ -54,8 +52,8 @@ class OrderItem(models.Model):
         related_name="order_items",
     )
     quantity = models.PositiveIntegerField()
-    unit_price = models.DecimalField(max_digits=12, decimal_places=2)
-    line_total = models.DecimalField(max_digits=14, decimal_places=2)
+    unit_price = models.PositiveIntegerField()
+    line_total = models.PositiveBigIntegerField()
 
     class Meta:
         constraints = [
@@ -68,11 +66,11 @@ class OrderItem(models.Model):
                 name="chk_order_item_quantity_positive",
             ),
             models.CheckConstraint(
-                condition=models.Q(unit_price__gte=Decimal("0.00")),
-                name="chk_order_item_unit_price_non_neg",
+                condition=models.Q(unit_price__gt=0),
+                name="chk_order_item_unit_price_positive",
             ),
             models.CheckConstraint(
-                condition=models.Q(line_total__gte=Decimal("0.00")),
-                name="chk_order_item_line_total_non_neg",
+                condition=models.Q(line_total__gt=0),
+                name="chk_order_item_line_total_positive",
             ),
         ]

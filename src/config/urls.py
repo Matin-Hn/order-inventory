@@ -29,7 +29,7 @@ from orders.views import (
     OrderDetailView,
     OrderListCreateView,
 )
-from payments.views import OrderPaymentSubmitView
+from payments.views import OrderPaymentListSubmitView
 
 urlpatterns = [
     # OpenAPI / Swagger Documentation
@@ -54,5 +54,5 @@ urlpatterns = [
     path("api/v1/operations/expire-reservations/", ExpireReservationsOperationView.as_view(), name="expire-reservations"),
 
     # Payments
-    path("api/v1/orders/<uuid:order_id>/payments/", OrderPaymentSubmitView.as_view(), name="order-payment-submit"),
+    path("api/v1/orders/<uuid:order_id>/payments/", OrderPaymentListSubmitView.as_view(), name="order-payment-list-submit"),
 ]

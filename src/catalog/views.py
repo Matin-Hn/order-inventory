@@ -2,15 +2,13 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from catalog.models import Product
-from catalog.selectors import list_products
+from catalog.selectors import get_product_by_id, list_products
 from catalog.serializers import (
     ProductCreateSerializer,
     ProductOutputSerializer,
     ProductUpdateSerializer,
 )
 from catalog.services import create_product, deactivate_product, update_product
-from common.exceptions import NotFoundDomainError
 from common.pagination import StandardPagination
 
 
@@ -48,15 +46,9 @@ class ProductListCreateView(APIView):
 
 
 class ProductDetailView(APIView):
-    def _get_product(self, product_id):
-        product = Product.objects.select_related("stock").filter(id=product_id).first()
-        if product is None:
-            raise NotFoundDomainError("Product not found.")
-        return product
-
     @extend_schema(summary="Retrieve product details", responses={200: ProductOutputSerializer})
     def get(self, request, product_id):
-        product = self._get_product(product_id)
+        product = get_product_by_id(product_id=product_id)
         return Response(ProductOutputSerializer(product).data)
 
     @extend_schema(

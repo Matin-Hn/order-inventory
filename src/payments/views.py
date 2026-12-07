@@ -1,20 +1,26 @@
-from drf_spectacular.utils import OpenApiParameter, extend_schema
+from drf_spectacular.utils import extend_schema
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from common.idempotency import idempotent_endpoint
+from common.idempotency import IDEMPOTENCY_HEADER_PARAM, idempotent_endpoint
+from common.pagination import StandardPagination
+from payments.selectors import list_payment_attempts_for_order
 from payments.serializers import PaymentAttemptOutputSerializer, PaymentSubmitSerializer
 from payments.services import submit_payment
 
-IDEMPOTENCY_HEADER_PARAM = OpenApiParameter(
-    name="Idempotency-Key",
-    type=str,
-    location=OpenApiParameter.HEADER,
-    required=True,
-    description="Unique client-generated key to safely retry mutating requests.",
-)
 
+class OrderPaymentListSubmitView(APIView):
+    @extend_schema(
+        summary="List payment attempts for an order",
+        responses={200: PaymentAttemptOutputSerializer(many=True)},
+    )
+    def get(self, request, order_id):
+        qs = list_payment_attempts_for_order(order_id=order_id)
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        return paginator.get_paginated_response(
+            PaymentAttemptOutputSerializer(page, many=True).data
+        )
 
-class OrderPaymentSubmitView(APIView):
     @extend_schema(
         summary="Submit simulated payment for an order",
         parameters=[IDEMPOTENCY_HEADER_PARAM],

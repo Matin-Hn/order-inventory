@@ -1,6 +1,5 @@
 from rest_framework import serializers
 from orders.models import Order, OrderItem
-from payments.serializers import PaymentAttemptOutputSerializer
 
 
 class OrderItemInputSerializer(serializers.Serializer):
@@ -37,7 +36,6 @@ class OrderItemOutputSerializer(serializers.ModelSerializer):
 
 class OrderOutputSerializer(serializers.ModelSerializer):
     items = OrderItemOutputSerializer(many=True, read_only=True)
-    payment_attempts = PaymentAttemptOutputSerializer(many=True, read_only=True)
 
     class Meta:
         model = Order
@@ -52,7 +50,6 @@ class OrderOutputSerializer(serializers.ModelSerializer):
             "cancelled_at",
             "cancellation_reason",
             "items",
-            "payment_attempts",
             "created_at",
             "updated_at",
         ]

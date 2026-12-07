@@ -1,12 +1,13 @@
 from rest_framework import serializers
+from payments.gateway import PaymentSimulationOutcome
 from payments.models import PaymentAttempt
 
 
 class PaymentSubmitSerializer(serializers.Serializer):
     simulate_outcome = serializers.ChoiceField(
-        choices=["SUCCEED", "FAIL"],
+        choices=[outcome.value for outcome in PaymentSimulationOutcome],
         required=False,
-        default="SUCCEED",
+        default=PaymentSimulationOutcome.SUCCEED.value,
     )
 
 
@@ -25,4 +26,4 @@ class PaymentAttemptOutputSerializer(serializers.ModelSerializer):
             "provider_reference",
             "failure_reason",
             "created_at",
-        ]   
+        ]

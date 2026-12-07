@@ -1,7 +1,4 @@
 from django.db import models
-
-from decimal import Decimal
-from django.db import models
 from common.models import TimeStampedUUIDModel
 
 
@@ -10,13 +7,15 @@ class PaymentAttempt(TimeStampedUUIDModel):
         PENDING = "PENDING", "Pending"
         SUCCEEDED = "SUCCEEDED", "Succeeded"
         FAILED = "FAILED", "Failed"
+        REQUIRES_REFUND = "REQUIRES_REFUND", "Requires Refund"
 
     order = models.ForeignKey(
         "orders.Order",
         on_delete=models.PROTECT,
         related_name="payment_attempts",
     )
-    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    # Stored as positive 64-bit integer in Iranian Toman (IRT).
+    amount = models.PositiveBigIntegerField()
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -36,7 +35,7 @@ class PaymentAttempt(TimeStampedUUIDModel):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(amount__gt=Decimal("0.00")),
+                condition=models.Q(amount__gt=0),
                 name="chk_payment_amount_positive",
             )
         ]

@@ -2,18 +2,20 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from common.exceptions import NotFoundDomainError
-from common.idempotency import idempotent_endpoint
+from common.idempotency import IDEMPOTENCY_HEADER_PARAM, idempotent_endpoint
 from common.pagination import StandardPagination
-from orders.models import Order
-from orders.selectors import list_orders
+from orders.selectors import get_order_by_id, list_orders
 from orders.serializers import (
     OrderCancelSerializer,
     OrderCreateSerializer,
     OrderOutputSerializer,
 )
-from orders.services import cancel_order, create_order, expire_overdue_reservations
-from payments.views import IDEMPOTENCY_HEADER_PARAM
+from orders.services import (
+    OrderLineInput,
+    cancel_order,
+    create_order,
+    expire_overdue_reservations,
+)
 
 
 class OrderListCreateView(APIView):
@@ -41,25 +43,22 @@ class OrderListCreateView(APIView):
     def post(self, request):
         serializer = OrderCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        line_inputs = [
+            OrderLineInput(product_id=item["product_id"], quantity=item["quantity"])
+            for item in serializer.validated_data["items"]
+        ]
         order = create_order(
             customer_id=serializer.validated_data["customer_id"],
-            raw_items=serializer.validated_data["items"],
+            items=line_inputs,
         )
-        # Reload with related items for clean output
-        order = Order.objects.prefetch_related("items__product", "payment_attempts").get(id=order.id)
+        order = get_order_by_id(order_id=order.id)
         return Response(OrderOutputSerializer(order).data, status=status.HTTP_201_CREATED)
 
 
 class OrderDetailView(APIView):
     @extend_schema(summary="Retrieve order details", responses={200: OrderOutputSerializer})
     def get(self, request, order_id):
-        order = (
-            Order.objects.prefetch_related("items__product", "payment_attempts")
-            .filter(id=order_id)
-            .first()
-        )
-        if order is None:
-            raise NotFoundDomainError("Order not found.")
+        order = get_order_by_id(order_id=order_id)
         return Response(OrderOutputSerializer(order).data)
 
 
@@ -73,7 +72,7 @@ class OrderCancelView(APIView):
         serializer = OrderCancelSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         cancel_order(order_id=order_id, reason=serializer.validated_data["reason"])
-        order = Order.objects.prefetch_related("items__product", "payment_attempts").get(id=order_id)
+        order = get_order_by_id(order_id=order_id)
         return Response(OrderOutputSerializer(order).data)
 
 
