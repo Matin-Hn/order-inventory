@@ -24,12 +24,15 @@ environ.Env.read_env(ROOT_DIR / ".env")
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-k#)@w#!cpf=@3twp6!m^e@#nk3l%$jb)8*!zp9#xd7x4=8ukdc'
+SECRET_KEY = env(
+    "DJANGO_SECRET_KEY",
+    default="django-insecure-local-dev-only-change-in-production",
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = env.bool("DJANGO_DEBUG", default=True)
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=["127.0.0.1", "localhost"])
 
 
 # Application definition
@@ -83,8 +86,6 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-import os
-
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
@@ -96,8 +97,9 @@ DATABASES = {
     }
 }
 
-RESERVATION_TTL_SECONDS = int(os.getenv("RESERVATION_TTL_SECONDS", 900))  # 15 minutes
-DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "USD")
+RESERVATION_TTL_SECONDS = env.int("RESERVATION_TTL_SECONDS", default=900)  # 15 minutes
+DEFAULT_CURRENCY = env("DEFAULT_CURRENCY", default="IRT")
+LOG_LEVEL = env("LOG_LEVEL", default="INFO")
 
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
@@ -155,7 +157,33 @@ REST_FRAMEWORK = {
 
 SPECTACULAR_SETTINGS = {
     "TITLE": "Order & Inventory Management API",
-    "DESCRIPTION": "Backend API for managing products, inventory reservations, orders, and simulated payments.",
+    "DESCRIPTION": (
+        "Backend API for managing products, inventory reservations, orders, and simulated payments. "
+        "Monetary amounts are represented as positive integers in Iranian Toman (IRT)."
+    ),
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
+}
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "json": {
+            "()": "common.logging.StructuredJSONFormatter",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "json",
+        },
+    },
+    "loggers": {
+        "common": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+        "catalog": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+        "inventory": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+        "orders": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+        "payments": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+    },
 }
