@@ -1,0 +1,28 @@
+C4Container
+    title Container Diagram — Order & Inventory Management System
+
+    Person(customer, "Customer / Storefront Client", "Browses active products, places and cancels orders, and submits payments using Idempotency-Key headers.")
+    Person(operator, "Store & Operations Admin", "Manages product catalog, receives/adjusts inventory, inspects audit ledgers, triggers expiry sweeps, and views OpenAPI docs.")
+
+    System_Ext(scheduler, "Cron / Task Scheduler", "Periodically invokes reservation expiry sweeps (external cron or orchestrator).")
+
+    System_Boundary(system, "Order & Inventory Management System") {
+        Container(api, "Order & Inventory REST API", "Python 3.12, Django 6.1, DRF 3.18, drf-spectacular", "Modular monolith (catalog, inventory, orders, payments, common). Serves /api/v1/* endpoints and Swagger/ReDoc UI (/api/docs/, /api/redoc/). Enforces atomic idempotency, pessimistic stock locking, split-transaction payments, and transactional outbox recording.")
+        Container(expiry_job, "Reservation Expiry CLI Job", "Python 3.12, Django Management Command", "Runs manage.py release_expired_reservations to sweep overdue PENDING_PAYMENT orders past RESERVATION_TTL_SECONDS and release reserved stock once.")
+        ContainerDb(postgres, "PostgreSQL Database", "PostgreSQL 18 (Docker)", "Stores products, stock, immutable stock movements, orders & IRT price snapshots, payment attempts, idempotency keys, and outbox notification events. Enforces ACID transactions, SELECT FOR UPDATE row locks, and check/partial unique constraints.")
+    }
+
+    System_Ext(payment_gateway, "Payment Gateway (Simulated)", "In-process SimulatedPaymentGateway behind PaymentGateway Protocol; authorizes or declines charges outside DB locks.")
+    System_Ext(notification_sink, "Notification & Log Sink (Mock)", "LoggingNotificationDispatcher & StructuredJSONFormatter; emits post-commit ORDER_CONFIRMED / ORDER_CANCELLED events and redacted JSON logs to stdout.")
+
+    Rel(customer, api, "Places/cancels orders, submits payments, browses catalog", "HTTPS / REST JSON + Idempotency-Key")
+    Rel(operator, api, "Manages products & stock, triggers expiry sweeps, inspects API docs", "HTTPS / REST JSON")
+    Rel(scheduler, expiry_job, "Triggers scheduled expiry sweeps", "CLI / Cron")
+
+    Rel(api, postgres, "Reads/writes domain data, acquires row locks, persists outbox & idempotency keys", "TCP / PostgreSQL (psycopg 3)")
+    Rel(expiry_job, postgres, "Locks overdue orders, marks EXPIRED, releases reserved stock", "TCP / PostgreSQL (psycopg 3)")
+
+    Rel(api, payment_gateway, "Charges order outside DB transaction (SUCCEED / FAIL)", "Python Protocol (in-process)")
+    Rel(api, notification_sink, "Dispatches outbox events in transaction.on_commit() and writes structured logs", "stdout / JSON")
+
+    UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
