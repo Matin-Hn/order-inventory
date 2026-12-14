@@ -1,0 +1,137 @@
+@startuml activity-diagram
+title Activity Diagram — Order Placement, Split-Transaction Payment & Partial Failure Recovery
+
+skinparam shadowing false
+skinparam activity {
+    BackgroundColor #F8FAFC
+    BorderColor #334155
+    DiamondBackgroundColor #FEF9C3
+    DiamondBorderColor #A16207
+}
+
+|Client|
+start
+:POST /api/v1/orders/\n(Idempotency-Key, customer_id, items);
+
+|API & Idempotency Layer|
+if (Idempotency-Key header present?) then (no)
+    :Return 400 Bad Request\n(idempotency_key_required);
+    stop
+else (yes)
+    :Compute SHA-256 request_hash\n& call claim_idempotency_key();
+    if (Key claimed?) then (no)
+        if (request_hash matches?) then (no)
+            :Return 409 Conflict\n(idempotency_key_conflict);
+            stop
+        elseif (status == IN_PROGRESS?) then (yes)
+            :Return 409 Conflict\n(idempotency_key_in_progress);
+            stop
+        else (COMPLETED)
+            :Replay cached response\nwith X-Idempotent-Replay: true;
+            stop
+        endif
+    endif
+endif
+
+|Orders & Inventory Services|
+:Validate customer_id, non-empty items,\npositive quantities, no duplicate products;
+:Fetch products via catalog.selectors\nand verify all exist & is_active == true;
+if (All products exist & active?) then (no)
+    :Raise ValidationDomainError (400)\nor NotFoundDomainError (404);
+    stop
+endif
+:Compute server-side IRT unit_price,\nline_total, total_amount & reservation_expires_at;
+
+partition "Transaction 1: Atomic Checkout & Reservation" {
+    :Insert Order (PENDING_PAYMENT)\n& bulk insert OrderItem snapshots;
+    :Sort items by product_id ASC;\nSELECT Stock FOR UPDATE ORDER BY product_id;
+    if (available_quantity >= qty for all items?) then (no)
+        :ROLLBACK Transaction 1\n(zero partial reservations);
+        |API & Idempotency Layer|
+        :Complete IdempotencyKey (409)\n& return 409 Conflict;
+        stop
+    else (yes)
+        |Orders & Inventory Services|
+        :Move available -> reserved;\nInsert StockMovement (RESERVE, ref=ORDER);\nCOMMIT Transaction 1;
+    endif
+}
+
+|API & Idempotency Layer|
+:Mark IdempotencyKey COMPLETED (201);
+
+|Client|
+:Receive 201 Created (Order PENDING_PAYMENT);
+:POST /api/v1/orders/{id}/payments/\n(Idempotency-Key, simulate_outcome);
+
+|API & Idempotency Layer|
+:Claim IdempotencyKey (scope="payments:submit");
+
+|Payments Service & Gateway|
+:Call orders.services.prepare_order_for_payment(order_id)\n(no DB lock held across gateway);
+if (Order exists & PENDING_PAYMENT?) then (no)
+    :Raise 404 / 409 DomainError;
+    stop
+elseif (reservation_expires_at <= now()?) then (yes)
+    |Orders & Inventory Services|
+    :Dedicated atomic block:\nLock Order FOR UPDATE, mark EXPIRED,\nrelease_items(), COMMIT;
+    |API & Idempotency Layer|
+    :Return 409 Conflict\n("Order reservation has expired.");
+    stop
+endif
+
+|Payments Service & Gateway|
+:Insert PaymentAttempt (status = PENDING);
+:Invoke PaymentGateway.charge()\n[Outside DB Transaction & Row Locks];
+
+if (Gateway raised unexpected exception?) then (yes)
+    :Update PaymentAttempt -> FAILED;
+    |API & Idempotency Layer|
+    :Release IN_PROGRESS IdempotencyKey\n& return 500 error;
+    stop
+elseif (gateway_result.succeeded == true?) then (yes)
+    |Orders & Inventory Services|
+    partition "Transaction 2: Atomic Confirmation" {
+        :Lock Order FOR UPDATE;\nRe-verify PENDING_PAYMENT & now() < expires_at;
+        if (Still PENDING_PAYMENT & within TTL?) then (yes)
+            :commit_items() (reserved -= qty, COMMIT movement);\nUpdate Order -> CONFIRMED & confirmed_at;\nInsert NotificationEvent (ORDER_CONFIRMED, PENDING);\nCOMMIT Transaction 2;
+            fork
+                |Payments Service & Gateway|
+                :Update PaymentAttempt -> SUCCEEDED\n(store provider_reference);
+                |API & Idempotency Layer|
+                :Mark IdempotencyKey COMPLETED (200)\n& return 200 OK;
+            fork again
+                |Outbox Dispatcher|
+                :transaction.on_commit():\nLoggingNotificationDispatcher.dispatch();
+                if (Dispatch succeeded?) then (yes)
+                    :Update NotificationEvent -> SENT;
+                else (no)
+                    :Log exception & mark FAILED\n(order remains CONFIRMED);
+                endif
+            end fork
+            stop
+        else (no — Expired or Cancelled Mid-Flight)
+            |Orders & Inventory Services|
+            if (Order is overdue PENDING_PAYMENT?) then (yes)
+                :Mark EXPIRED & release_items() once;
+            endif
+            :COMMIT Transaction 2;
+            |Payments Service & Gateway|
+            :Update PaymentAttempt -> REQUIRES_REFUND\n(preserve provider_reference & reason);\nLog ERROR;
+            |API & Idempotency Layer|
+            :Mark IdempotencyKey COMPLETED (409)\n& return 409 Conflict (payment_settlement_conflict);
+            stop
+        endif
+    }
+else (Declined — gateway_result.succeeded == false)
+    |Orders & Inventory Services|
+    partition "Transaction 2: Atomic Payment Failure" {
+        :Lock Order FOR UPDATE;\nVerify PENDING_PAYMENT & TTL;\nrelease_items() once (RELEASE movement);\nUpdate Order -> PAYMENT_FAILED;\nCOMMIT Transaction 2;
+    }
+    |Payments Service & Gateway|
+    :Update PaymentAttempt -> FAILED\n(store failure_reason);
+    |API & Idempotency Layer|
+    :Mark IdempotencyKey COMPLETED\n& return 200 OK (or 409 if already terminal);
+    stop
+endif
+
+@enduml

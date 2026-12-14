@@ -1,0 +1,280 @@
+@startuml class-diagram
+title Class Diagram — Order & Inventory Management System
+
+skinparam classAttributeIconSize 0
+skinparam packageStyle folder
+skinparam shadowing false
+skinparam linetype ortho
+
+package "common" {
+    abstract class TimeStampedUUIDModel {
+        +id : UUID <<PK>>
+        +created_at : DateTime
+        +updated_at : DateTime
+    }
+
+    enum "IdempotencyKey.Status" as IdempotencyStatus {
+        IN_PROGRESS
+        COMPLETED
+    }
+
+    class IdempotencyKey {
+        +id : UUID <<PK>>
+        +scope : str
+        +key : str
+        +request_hash : str
+        +status : IdempotencyStatus
+        +response_status : int?
+        +response_body : JSON?
+        +created_at : DateTime
+        +updated_at : DateTime
+    }
+
+    enum "NotificationEvent.EventType" as NotificationEventType {
+        ORDER_CONFIRMED
+        ORDER_CANCELLED
+    }
+
+    enum "NotificationEvent.Status" as NotificationStatus {
+        PENDING
+        SENT
+        FAILED
+    }
+
+    class NotificationEvent {
+        +id : UUID <<PK>>
+        +aggregate_type : str
+        +aggregate_id : UUID
+        +event_type : NotificationEventType
+        +payload : JSON
+        +status : NotificationStatus
+        +created_at : DateTime
+    }
+
+    interface NotificationDispatcher <<Protocol>> {
+        +dispatch(event : NotificationEvent) : None
+    }
+
+    class LoggingNotificationDispatcher {
+        +dispatch(event : NotificationEvent) : None
+    }
+
+    class DomainError <<Exception>> {
+        +default_code : str = "domain_error"
+        +message : str
+        +code : str
+    }
+    class ValidationDomainError <<Exception>> {
+        +default_code : str = "validation_error"
+    }
+    class NotFoundDomainError <<Exception>> {
+        +default_code : str = "not_found"
+    }
+    class ConflictDomainError <<Exception>> {
+        +default_code : str = "conflict"
+    }
+}
+
+package "catalog" {
+    class Product {
+        +sku : str <<unique>>
+        +name : str
+        +description : str
+        +price : int {> 0, IRT}
+        +is_active : bool = true
+    }
+
+    class CatalogServices <<module>> {
+        +create_product(sku, name, price, description, is_active) : Product
+        +update_product(product_id, name, description, price, is_active) : Product
+        +deactivate_product(product_id) : Product
+    }
+}
+
+package "inventory" {
+    class Stock {
+        +available_quantity : int {>= 0}
+        +reserved_quantity : int {>= 0}
+    }
+
+    enum "StockMovement.MovementType" as MovementType {
+        RECEIVE
+        ADJUST
+        RESERVE
+        RELEASE
+        COMMIT
+    }
+
+    enum "StockMovement.ReferenceType" as ReferenceType {
+        ORDER
+        MANUAL_RECEIPT
+        MANUAL_ADJUSTMENT
+    }
+
+    class StockMovement {
+        +id : UUID <<PK>>
+        +movement_type : MovementType
+        +quantity_delta : int
+        +available_after : int
+        +reserved_after : int
+        +reference_type : ReferenceType
+        +reference_id : str
+        +reason : str
+        +created_at : DateTime
+    }
+
+    class StockLineItem <<dataclass>> {
+        +product_id : UUID
+        +quantity : int
+    }
+
+    class InventoryServices <<module>> {
+        +receive_stock(product_id, quantity, reference_id, reason) : Stock
+        +adjust_stock(product_id, quantity_delta, reference_id, reason) : Stock
+        +reserve_items(order_id, items) : None
+        +release_items(order_id, items, reason) : None
+        +commit_items(order_id, items) : None
+    }
+}
+
+package "orders" {
+    enum OrderStatus {
+        PENDING_PAYMENT
+        CONFIRMED
+        PAYMENT_FAILED
+        CANCELLED
+        EXPIRED
+    }
+
+    class Order {
+        +customer_id : str
+        +status : OrderStatus
+        +total_amount : int {> 0, BigInt IRT}
+        +currency : str = "IRT"
+        +reservation_expires_at : DateTime
+        +confirmed_at : DateTime?
+        +cancelled_at : DateTime?
+        +cancellation_reason : str
+    }
+
+    class OrderItem {
+        +id : UUID <<PK>>
+        +quantity : int {> 0}
+        +unit_price : int {> 0, IRT}
+        +line_total : int {> 0, BigInt IRT}
+    }
+
+    class OrderLineInput <<dataclass>> {
+        +product_id : UUID
+        +quantity : int
+    }
+
+    class OrderPaymentContext <<dataclass>> {
+        +order_id : UUID
+        +customer_id : str
+        +total_amount : int
+        +currency : str
+    }
+
+    class OrderSettlementResult <<dataclass>> {
+        +order_id : UUID
+        +order_status : str
+        +settled : bool
+        +reason : str
+    }
+
+    class OrderServices <<module>> {
+        +create_order(customer_id, items) : Order
+        +cancel_order(order_id, reason) : Order
+        +prepare_order_for_payment(order_id) : OrderPaymentContext
+        +confirm_order_payment(order_id, provider_reference) : OrderSettlementResult
+        +fail_order_payment(order_id, failure_reason) : OrderSettlementResult
+        +expire_overdue_reservations() : int
+        +transition_order_status(order, target_status) : None
+    }
+}
+
+package "payments" {
+    enum "PaymentAttempt.Status" as PaymentAttemptStatus {
+        PENDING
+        SUCCEEDED
+        FAILED
+        REQUIRES_REFUND
+    }
+
+    class PaymentAttempt {
+        +amount : int {> 0, BigInt IRT}
+        +status : PaymentAttemptStatus
+        +provider_reference : str? <<unique>>
+        +failure_reason : str
+    }
+
+    enum PaymentSimulationOutcome {
+        SUCCEED
+        FAIL
+    }
+
+    class GatewayChargeResult <<dataclass>> {
+        +succeeded : bool
+        +provider_reference : str?
+        +failure_reason : str
+    }
+
+    interface PaymentGateway <<Protocol>> {
+        +charge(order_id, amount, currency, simulate_outcome) : GatewayChargeResult
+    }
+
+    class SimulatedPaymentGateway {
+        +charge(order_id, amount, currency, simulate_outcome) : GatewayChargeResult
+    }
+
+    class PaymentServices <<module>> {
+        +submit_payment(order_id, simulate_outcome, gateway) : PaymentAttempt
+    }
+}
+
+' Inheritance
+TimeStampedUUIDModel <|-- Product
+TimeStampedUUIDModel <|-- Stock
+TimeStampedUUIDModel <|-- Order
+TimeStampedUUIDModel <|-- PaymentAttempt
+
+DomainError <|-- ValidationDomainError
+DomainError <|-- NotFoundDomainError
+DomainError <|-- ConflictDomainError
+
+' Realization
+NotificationDispatcher <|.. LoggingNotificationDispatcher
+PaymentGateway <|.. SimulatedPaymentGateway
+
+' Domain relationships
+Product "1" -- "0..1" Stock : stock (PROTECT)
+Stock "1" *-- "0..*" StockMovement : movements (PROTECT)
+Order "1" *-- "1..*" OrderItem : items (CASCADE)
+Product "1" <-- "0..*" OrderItem : product (PROTECT)
+Order "1" -- "0..*" PaymentAttempt : payment_attempts (PROTECT)
+
+' Enum & DTO relationships
+IdempotencyKey --> IdempotencyStatus
+NotificationEvent --> NotificationEventType
+NotificationEvent --> NotificationStatus
+NotificationDispatcher ..> NotificationEvent
+StockMovement --> MovementType
+StockMovement --> ReferenceType
+Order --> OrderStatus
+PaymentAttempt --> PaymentAttemptStatus
+PaymentGateway ..> PaymentSimulationOutcome
+PaymentGateway ..> GatewayChargeResult
+
+' Service DAG dependencies (payments -> orders -> inventory -> catalog -> common)
+PaymentServices ..> OrderServices : prepare / confirm / fail
+PaymentServices ..> PaymentGateway : charges outside DB lock
+PaymentServices ..> PaymentAttempt
+OrderServices ..> InventoryServices : reserve / release / commit
+OrderServices ..> Product : reads active IRT prices
+OrderServices ..> NotificationEvent : enqueues outbox
+InventoryServices ..> Product : validates existence
+InventoryServices ..> StockLineItem
+CatalogServices ..> Product
+
+@enduml

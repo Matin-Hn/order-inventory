@@ -1,0 +1,97 @@
+@startuml use-case-diagram
+title Use Case Diagram — Order & Inventory Management System
+
+left to right direction
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam actorStyle awesome
+skinparam roundcorner 12
+
+actor "Customer /\nStorefront Client" as Customer
+actor "Store & Operations\nAdmin" as Admin
+actor "Task Scheduler /\nCron" as Scheduler
+
+actor "Simulated Payment\nGateway" as Gateway <<External>>
+actor "Notification &\nLog Sink" as Notifier <<External>>
+
+rectangle "Order & Inventory Management System" {
+
+    package "Catalog" {
+        usecase "UC-01: Browse & View Products" as UC01
+        usecase "UC-02: Create Product" as UC02
+        usecase "UC-03: Update Product" as UC03
+        usecase "UC-04: Deactivate Product" as UC04
+    }
+
+    package "Inventory" {
+        usecase "UC-05: View Product Stock" as UC05
+        usecase "UC-06: Receive Stock" as UC06
+        usecase "UC-07: Adjust Stock" as UC07
+        usecase "UC-08: View Stock Movement Ledger" as UC08
+        usecase "UC-16: Reserve / Release / Commit\nStock & Log Movement" as UC16
+    }
+
+    package "Orders & Operations" {
+        usecase "UC-09: Place Order &\nReserve Stock" as UC09
+        usecase "UC-10: List & Retrieve Orders" as UC10
+        usecase "UC-11: Cancel Pending Order" as UC11
+        usecase "UC-12: Sweep Expired Reservations" as UC12
+        usecase "UC-17: Lazily Expire\nOverdue Reservation" as UC17
+    }
+
+    package "Payments" {
+        usecase "UC-13: Submit Order Payment" as UC13
+        usecase "UC-14: View Payment Attempts" as UC14
+        usecase "UC-19: Flag Payment as\nREQUIRES_REFUND" as UC19
+    }
+
+    package "Common Infrastructure" {
+        usecase "UC-15: Enforce Request\nIdempotency" as UC15
+        usecase "UC-18: Enqueue & Dispatch\nOutbox Notification" as UC18
+        usecase "UC-20: Inspect OpenAPI /\nSwagger Docs" as UC20
+    }
+}
+
+' Primary actor associations
+Customer --> UC01
+Customer --> UC09
+Customer --> UC10
+Customer --> UC11
+Customer --> UC13
+Customer --> UC14
+
+Admin --> UC01
+Admin --> UC02
+Admin --> UC03
+Admin --> UC04
+Admin --> UC05
+Admin --> UC06
+Admin --> UC07
+Admin --> UC08
+Admin --> UC10
+Admin --> UC12
+Admin --> UC14
+Admin --> UC20
+
+Scheduler --> UC12
+
+' Include relationships
+UC09 ..> UC15 : <<include>>
+UC09 ..> UC16 : <<include>>
+UC11 ..> UC16 : <<include>>
+UC11 ..> UC18 : <<include>>
+UC12 ..> UC16 : <<include>>
+UC13 ..> UC15 : <<include>>
+UC13 ..> UC16 : <<include>>
+
+' Extend relationships
+UC17 ..> UC11 : <<extend>>\n[TTL elapsed]
+UC17 ..> UC13 : <<extend>>\n[TTL elapsed]
+UC18 ..> UC13 : <<extend>>\n[order confirmed]
+UC19 ..> UC13 : <<extend>>\n[expired/cancelled mid-flight]
+
+' Secondary actor associations
+UC13 --> Gateway
+UC18 --> Notifier
+
+@enduml

@@ -1,0 +1,83 @@
+@startuml state-machine-diagram
+title State Machine Diagrams — Order, PaymentAttempt, IdempotencyKey & Outbox
+
+skinparam shadowing false
+skinparam state {
+    BackgroundColor #F8FAFC
+    BorderColor #334155
+    ArrowColor #1E293B
+    FontColor #0F172A
+}
+
+state "Order Lifecycle (orders.models.OrderStatus)" as OrderSM {
+    [*] --> PENDING_PAYMENT : create_order()\n[active products & stock available]\n/ snapshot IRT prices; reserve_items(); set TTL
+
+    state PENDING_PAYMENT {
+        [*] --> ReservationActive
+        ReservationActive --> ReservationOverdue : reservation_expires_at <= now()
+    }
+
+    PENDING_PAYMENT --> CONFIRMED : confirm_order_payment()\n[status == PENDING_PAYMENT && now() < expires_at]\n/ commit_items(); set confirmed_at; enqueue ORDER_CONFIRMED
+
+    PENDING_PAYMENT --> PAYMENT_FAILED : fail_order_payment()\n[status == PENDING_PAYMENT && now() < expires_at]\n/ release_items() once
+
+    PENDING_PAYMENT --> CANCELLED : cancel_order()\n[status == PENDING_PAYMENT && now() < expires_at]\n/ set cancelled_at & reason; release_items() once;\n  enqueue ORDER_CANCELLED
+
+    PENDING_PAYMENT --> EXPIRED : expire_overdue_reservations() | lazy expiry\n[status == PENDING_PAYMENT && now() >= expires_at]\n/ release_items() once
+
+    CONFIRMED --> [*]
+    PAYMENT_FAILED --> [*]
+    CANCELLED --> [*]
+    EXPIRED --> [*]
+
+    note right of CONFIRMED
+        Terminal state.
+        Any further transition raises
+        ConflictDomainError (409).
+    end note
+}
+
+state "PaymentAttempt Lifecycle (payments.models.PaymentAttempt.Status)" as PaymentSM {
+    [*] --> PAY_PENDING : submit_payment()\n[prepare_order_for_payment() valid]\n/ persist PENDING before gateway call
+
+    state "PENDING" as PAY_PENDING
+    state "SUCCEEDED" as PAY_SUCCEEDED
+    state "REQUIRES_REFUND" as PAY_REFUND
+    state "FAILED" as PAY_FAILED
+
+    PAY_PENDING --> PAY_SUCCEEDED : gateway succeeded\n[confirm_order_payment().settled == true]\n/ save provider_reference
+
+    PAY_PENDING --> PAY_REFUND : gateway succeeded\n[order EXPIRED or CANCELLED mid-flight]\n/ preserve provider_reference; log ERROR; raise 409
+
+    PAY_PENDING --> PAY_FAILED : gateway declined or raised exception\n/ save failure_reason; fail_order_payment() if declined
+
+    PAY_SUCCEEDED --> [*]
+    PAY_REFUND --> [*]
+    PAY_FAILED --> [*]
+}
+
+state "IdempotencyKey Lifecycle (common.models.IdempotencyKey.Status)" as IdemSM {
+    [*] --> IN_PROGRESS : claim_idempotency_key()\n[UNIQUE(scope, key) free]
+
+    IN_PROGRESS --> COMPLETED : response 2xx / 4xx\n/ cache status & body
+    IN_PROGRESS --> [*] : response 5xx / exception\n/ delete IN_PROGRESS row
+
+    COMPLETED --> COMPLETED : same key & hash / replay (X-Idempotent-Replay: true)
+    COMPLETED --> COMPLETED : same key & different hash / raise 409
+}
+
+state "NotificationEvent Outbox Lifecycle (common.models.NotificationEvent.Status)" as OutboxSM {
+    [*] --> OUTBOX_PENDING : enqueue_notification_event()\n[inside DB transaction]
+
+    state "PENDING" as OUTBOX_PENDING
+    state "SENT" as OUTBOX_SENT
+    state "FAILED" as OUTBOX_FAILED
+
+    OUTBOX_PENDING --> OUTBOX_SENT : on_commit() dispatch ok
+    OUTBOX_PENDING --> OUTBOX_FAILED : on_commit() dispatch error\n/ log error (order stays committed)
+
+    OUTBOX_SENT --> [*]
+    OUTBOX_FAILED --> [*]
+}
+
+@enduml

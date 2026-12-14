@@ -1,0 +1,150 @@
+@startuml sequence-diagram
+title Sequence Diagram — Order Placement, Split-Transaction Payment & Partial Failure Handling
+
+autonumber
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+skinparam BoxPadding 10
+
+actor Client
+participant "DRF View +\n@idempotent_endpoint" as API
+participant "common.\nidempotency_service" as Idem
+participant "orders.\nservices" as OrderSvc
+participant "catalog.\nselectors" as CatSel
+participant "inventory.\nservices" as InvSvc
+participant "payments.\nservices" as PaySvc
+participant "SimulatedPayment\nGateway" as Gateway
+database "PostgreSQL" as DB
+participant "common.outbox\n(Dispatcher)" as Outbox
+
+== Phase 1: Idempotent Order Placement & Atomic Stock Reservation ==
+
+Client -> API : POST /api/v1/orders/\n(Idempotency-Key, items)
+activate API
+API -> Idem : claim_idempotency_key("orders:create", key, sha256)
+activate Idem
+Idem -> DB : INSERT IdempotencyKey (IN_PROGRESS)
+alt Existing key (not claimed)
+    Idem --> API : (existing_record, False)
+    alt request_hash mismatch
+        API --> Client : 409 Conflict (idempotency_key_conflict)
+    else status == IN_PROGRESS
+        API --> Client : 409 Conflict (idempotency_key_in_progress)
+    else status == COMPLETED
+        API --> Client : Cached status & body\n(X-Idempotent-Replay: true)
+    end
+else Claimed successfully
+    Idem --> API : (record, True)
+    deactivate Idem
+
+    API -> OrderSvc : create_order(customer_id, items)
+    activate OrderSvc
+    group Transaction 1: Atomic Checkout & Deadlock-Safe Reservation
+        OrderSvc -> DB : BEGIN TRANSACTION
+        OrderSvc -> CatSel : get_products_by_ids(product_ids)
+        CatSel -> DB : SELECT * FROM product WHERE id IN (...)
+        DB --> CatSel : Product rows
+        CatSel --> OrderSvc : dict[UUID, Product]
+        OrderSvc -> OrderSvc : Validate active products &\ncalculate server-side IRT totals
+        OrderSvc -> DB : INSERT Order (PENDING_PAYMENT, expires_at)\n& BULK INSERT OrderItem snapshots
+        OrderSvc -> InvSvc : reserve_items(order_id, items)
+        activate InvSvc
+        InvSvc -> DB : SELECT * FROM stock WHERE product_id IN (...)\nORDER BY product_id ASC FOR UPDATE
+        alt available_quantity >= qty for all items
+            InvSvc -> DB : UPDATE stock (available -= qty, reserved += qty)\nINSERT StockMovement (RESERVE, ref=ORDER)
+            InvSvc --> OrderSvc : OK
+            deactivate InvSvc
+            OrderSvc -> DB : COMMIT
+        else Insufficient stock
+            InvSvc --> OrderSvc : raise ConflictDomainError
+            OrderSvc -> DB : ROLLBACK (no partial reservations)
+        end
+    end
+    OrderSvc --> API : Order (PENDING_PAYMENT)
+    deactivate OrderSvc
+
+    API -> Idem : complete_idempotency_key(record.id, 201, body)
+    Idem -> DB : UPDATE IdempotencyKey (COMPLETED)
+    API --> Client : 201 Created (Order JSON)
+end
+deactivate API
+
+== Phase 2: Split-Transaction Payment & Partial Failure Handling ==
+
+Client -> API : POST /api/v1/orders/{id}/payments/\n(Idempotency-Key, simulate_outcome)
+activate API
+API -> Idem : claim_idempotency_key("payments:submit", key, sha256)
+Idem -> DB : INSERT IdempotencyKey (IN_PROGRESS)
+Idem --> API : (record, True)
+
+API -> PaySvc : submit_payment(order_id, simulate_outcome)
+activate PaySvc
+
+PaySvc -> OrderSvc : prepare_order_for_payment(order_id)
+activate OrderSvc
+OrderSvc -> DB : SELECT * FROM order WHERE id = order_id
+opt status == PENDING_PAYMENT && reservation_expires_at <= now()
+    OrderSvc -> DB : BEGIN / SELECT order FOR UPDATE /\nEXPIRED + release_items() / COMMIT
+    OrderSvc --> PaySvc : raise ConflictDomainError ("Order reservation has expired.")
+end
+OrderSvc --> PaySvc : OrderPaymentContext(order_id, total_amount, currency)
+deactivate OrderSvc
+
+PaySvc -> DB : INSERT PaymentAttempt (status=PENDING)
+
+PaySvc -> Gateway : charge(order_id, amount, currency, simulate_outcome)\n[Outside DB Transaction / Lock]
+activate Gateway
+Gateway --> PaySvc : GatewayChargeResult(succeeded, provider_reference, failure_reason)
+deactivate Gateway
+
+group Transaction 2: Atomic Order Settlement & Post-Commit Outbox
+    alt Gateway Succeeded
+        PaySvc -> OrderSvc : confirm_order_payment(order_id, provider_reference)
+        activate OrderSvc
+        OrderSvc -> DB : BEGIN & SELECT * FROM order WHERE id = order_id FOR UPDATE
+        alt status == PENDING_PAYMENT && now() < reservation_expires_at
+            OrderSvc -> InvSvc : commit_items(order_id, items)
+            InvSvc -> DB : Lock Stock ASC / UPDATE reserved -= qty /\nINSERT StockMovement (COMMIT)
+            OrderSvc -> DB : UPDATE Order (CONFIRMED, confirmed_at)
+            OrderSvc -> Outbox : enqueue_notification_event("ORDER", order_id, ORDER_CONFIRMED)
+            Outbox -> DB : INSERT NotificationEvent (PENDING)
+            OrderSvc -> DB : COMMIT
+            OrderSvc ->> Outbox : transaction.on_commit() -> dispatch()
+            Outbox -> DB : UPDATE NotificationEvent (SENT or FAILED)
+            OrderSvc --> PaySvc : OrderSettlementResult(settled=True, CONFIRMED)
+            deactivate OrderSvc
+            PaySvc -> DB : UPDATE PaymentAttempt (SUCCEEDED, provider_reference)
+            PaySvc --> API : PaymentAttempt (SUCCEEDED)
+            API -> Idem : complete_idempotency_key(record.id, 200, body)
+            API --> Client : 200 OK (PaymentAttempt SUCCEEDED)
+        else Expired or Cancelled Mid-Flight (Partial Failure)
+            opt Overdue PENDING_PAYMENT
+                OrderSvc -> InvSvc : release_items(order_id, items)
+                OrderSvc -> DB : UPDATE Order (EXPIRED)
+            end
+            OrderSvc -> DB : COMMIT
+            OrderSvc --> PaySvc : OrderSettlementResult(settled=False, status, reason)
+            PaySvc -> DB : UPDATE PaymentAttempt\n(REQUIRES_REFUND, provider_reference, reason)
+            PaySvc --> API : raise ConflictDomainError (payment_settlement_conflict)
+            API -> Idem : complete_idempotency_key(record.id, 409, error_body)
+            API --> Client : 409 Conflict (REQUIRES_REFUND preserved)
+        end
+    else Gateway Declined
+        PaySvc -> OrderSvc : fail_order_payment(order_id, failure_reason)
+        activate OrderSvc
+        OrderSvc -> DB : BEGIN & SELECT * FROM order FOR UPDATE
+        OrderSvc -> InvSvc : release_items(order_id, items, reason)
+        InvSvc -> DB : Lock Stock ASC / reserved -> available /\nINSERT StockMovement (RELEASE)
+        OrderSvc -> DB : UPDATE Order (PAYMENT_FAILED) & COMMIT
+        OrderSvc --> PaySvc : OrderSettlementResult(settled=True, PAYMENT_FAILED)
+        deactivate OrderSvc
+        PaySvc -> DB : UPDATE PaymentAttempt (FAILED, failure_reason)
+        PaySvc --> API : PaymentAttempt (FAILED)
+        API -> Idem : complete_idempotency_key(record.id, 200, body)
+        API --> Client : 200 OK (PaymentAttempt FAILED)
+    end
+end
+deactivate PaySvc
+deactivate API
+
+@enduml
